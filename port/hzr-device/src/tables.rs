@@ -1,70 +1,152 @@
 //! Generate `ship.hzr3`'s tables from the player's own `client.jar`.
 //!
-//! Every exporter command writes into the directory it is given, using the
-//! same relative paths the shipped bundle had, so a single output root is all
-//! the wiring needs. The commands are the ones `hzr-export` documents; the
-//! group crates are the library form of the exporter's helper binaries.
+//! Commands run across a bounded worker pool (default max 3 workers on iOS to
+//! avoid Jetsam OOM) with heavy exporters scheduled first to reduce tail latency.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Mutex;
+use std::time::Instant;
 
-/// Commands that produce one of the 38 tables, in the order they run.
+/// Commands that produce one of the 38 tables, heavy tasks first.
 pub const COMMANDS: [&str; 28] = [
+    "gameplay-compact",
+    "block-behaviours",
+    "creative-inventory",
+    "shapes",
+    "shape-tables",
+    "block-states",
+    "items",
+    "commands",
+    "mob-data",
+    "entity-models",
+    "render-definitions",
+    "worldgen-blocks",
+    "datafix-tables",
+    "registries",
+    "command-registries-full",
+    "landing-definitions",
+    "model-states",
+    "structure-blocks",
+    "entity-types",
+    "attributes",
+    "biome-parameters",
     "block-tags",
     "damage-tags",
     "damage-types",
     "damage-catalog",
     "player-float-ids",
-    "entity-types",
-    "attributes",
-    "biome-parameters",
-    "command-registries-full",
-    "landing-definitions",
-    "block-states",
-    "registries",
-    "shape-tables",
-    "render-definitions",
-    "datafix-tables",
-    "entity-models",
-    "worldgen-blocks",
-    "model-states",
-    "shapes",
-    "structure-blocks",
-    "commands",
-    "items",
-    "gameplay-compact",
-    "block-behaviours",
-    "creative-inventory",
-    "mob-data",
     "occlusion-index",
     "prepare-stamp",
 ];
+
+fn worker_count() -> usize {
+    if let Ok(raw) = std::env::var("NCLR_EXPORT_JOBS") {
+        if let Ok(parsed) = raw.parse::<usize>() {
+            return parsed.clamp(1, 8);
+        }
+    }
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(2)
+        .clamp(1, 3)
+}
 
 /// Run every table command with `out` as the resource root.
 pub fn generate(client_jar: &Path, out: &Path) -> Result<(), String> {
     generate_with_progress(client_jar, out, &|_, _| {})
 }
 
-/// Same, reporting `(done, total)` before each command runs.
+/// Same, reporting `(done, total)` safely across worker threads.
 pub fn generate_with_progress(
     client_jar: &Path,
     out: &Path,
-    progress: &dyn Fn(usize, usize),
+    progress: &(dyn Fn(usize, usize) + Sync),
 ) -> Result<(), String> {
     std::fs::create_dir_all(out).map_err(|e| format!("{}: {e}", out.display()))?;
-    for (index, command) in COMMANDS.iter().enumerate() {
-        progress(index, COMMANDS.len());
-        let target = target(command, out);
-        if let Some(parent) = target.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+    for command in COMMANDS {
+        let dest = target(command, out);
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("{}: {e}", parent.display()))?;
         }
-        run(command, client_jar, &target)?;
     }
-    progress(COMMANDS.len(), COMMANDS.len());
+
+    let total = COMMANDS.len();
+    let jobs = worker_count().min(total);
+    let started = Instant::now();
+    progress(0, total);
+
+    if jobs <= 1 {
+        for (index, command) in COMMANDS.iter().enumerate() {
+            let dest = target(command, out);
+            run_timed(command, client_jar, &dest)?;
+            progress(index + 1, total);
+        }
+        eprintln!(
+            "[hzr-device] exported {total} commands serially in {:?}",
+            started.elapsed()
+        );
+        return Ok(());
+    }
+
+    let next_index = AtomicUsize::new(0);
+    let completed = AtomicUsize::new(0);
+    let failed = AtomicBool::new(false);
+    let first_error: Mutex<Option<String>> = Mutex::new(None);
+    let progress_lock: Mutex<()> = Mutex::new(());
+
+    std::thread::scope(|scope| {
+        for _ in 0..jobs {
+            scope.spawn(|| loop {
+                if failed.load(Ordering::Relaxed) {
+                    break;
+                }
+                let index = next_index.fetch_add(1, Ordering::Relaxed);
+                if index >= total {
+                    break;
+                }
+                let command = COMMANDS[index];
+                let dest = target(command, out);
+                match run_timed(command, client_jar, &dest) {
+                    Ok(()) => {
+                        let done = completed.fetch_add(1, Ordering::Relaxed) + 1;
+                        let _guard = progress_lock.lock().ok();
+                        progress(done, total);
+                    }
+                    Err(err) => {
+                        failed.store(true, Ordering::Relaxed);
+                        if let Ok(mut slot) = first_error.lock() {
+                            if slot.is_none() {
+                                *slot = Some(format!("{command}: {err}"));
+                            }
+                        }
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    if let Some(err) = first_error.into_inner().ok().flatten() {
+        return Err(err);
+    }
+    eprintln!(
+        "[hzr-device] exported {total} commands with {jobs} workers in {:?}",
+        started.elapsed()
+    );
     Ok(())
 }
 
-/// File-writing commands take their own path; the rest take the resource root
-/// and write their fixed relative names into it.
+fn run_timed(command: &str, client_jar: &Path, out: &Path) -> Result<(), String> {
+    let t0 = Instant::now();
+    let res = run(command, client_jar, out);
+    if std::env::var_os("NCLR_PERF_LOG").is_some() {
+        eprintln!("[hzr-device][perf] {command}: {:?}", t0.elapsed());
+    }
+    res
+}
+
 fn target(command: &str, out: &Path) -> PathBuf {
     let file = match command {
         "block-tags" => Some("block-tags.json"),
