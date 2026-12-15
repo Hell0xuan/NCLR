@@ -1,0 +1,21 @@
+diff --git a/crates/horizon-client-render/src/hud.rs b/crates/horizon-client-render/src/hud.rs
+--- a/crates/horizon-client-render/src/hud.rs
++++ b/crates/horizon-client-render/src/hud.rs
+@@ -1962,12 +1962,12 @@
+             .get("nclr/menu_cursor")
+             .copied()
+             .filter(|r| r.w > 8 || r.h > 8);
++        let cursor_points = std::env::var("NCLR_MENU_CURSOR_SIZE_POINTS")
++            .ok()
++            .and_then(|value| value.parse::<f32>().ok())
++            .filter(|value| value.is_finite() && *value > 0.0 && *value <= 256.0)
++            .unwrap_or(9.0);
+         if let Some(r) = sprite {
+-            let cursor_points = std::env::var("NCLR_MENU_CURSOR_SIZE_POINTS")
+-                .ok()
+-                .and_then(|value| value.parse::<f32>().ok())
+-                .filter(|value| value.is_finite() && *value > 0.0 && *value <= 256.0)
+-                .unwrap_or(9.0);
+             let scale = cursor_points * pixels_per_point / (self.scale * r.w.max(r.h) as f32);
+             let (w, h) = (r.w as f32 * scale, r.h as f32 * scale);
+             self.rect_uv(center.0 - w / 2.0, center.1 - h / 2.0, w, h, r, u32::MAX);
