@@ -45,6 +45,27 @@ pub fn read_zip(path: &str) -> Result<BTreeMap<String, Vec<u8>>, String> {
     Ok(files)
 }
 
+/// Read only non-directory entries matching `prefix` from a jar (zip).
+pub fn read_zip_prefix(path: &str, prefix: &str) -> Result<BTreeMap<String, Vec<u8>>, String> {
+    let file = fs::File::open(path).map_err(|e| format!("{path}: {e}"))?;
+    let mut zip = zip::ZipArchive::new(file).map_err(|e| format!("{path}: {e}"))?;
+    let mut files = BTreeMap::new();
+    for i in 0..zip.len() {
+        let mut entry = zip.by_index(i).map_err(|e| e.to_string())?;
+        if entry.is_dir() {
+            continue;
+        }
+        let name = entry.name().map_err(|e| e.to_string())?;
+        if !name.starts_with(prefix) {
+            continue;
+        }
+        let mut data = Vec::with_capacity(entry.size() as usize);
+        entry.read_to_end(&mut data).map_err(|e| e.to_string())?;
+        files.insert(name.to_string(), data);
+    }
+    Ok(files)
+}
+
 /// Serialize a `String -> String` map pretty with sorted keys and a trailing
 /// newline, creating the parent directory.
 pub fn write_string_map(out: &str, map: BTreeMap<String, String>) -> Result<(), String> {
@@ -62,8 +83,8 @@ pub fn write_string_map(out: &str, map: BTreeMap<String, String>) -> Result<(), 
 
 /// `data/minecraft/tags/<kind>/*.json` -> one pretty-printed string per tag.
 pub fn export_tags(jar: &str, out: &str, kind: &str) -> Result<(), String> {
-    let files = read_zip(jar)?;
     let prefix = format!("data/minecraft/tags/{kind}/");
+    let files = read_zip_prefix(jar, &prefix)?;
     let mut tags = BTreeMap::new();
     for (name, data) in &files {
         let Some(rest) = name.strip_prefix(&prefix) else {
@@ -82,8 +103,8 @@ pub fn export_tags(jar: &str, out: &str, kind: &str) -> Result<(), String> {
 
 /// `damage-types.json`: each damage type's JSON as a pretty-printed string.
 pub fn export_damage_types(jar: &str, out: &str) -> Result<(), String> {
-    let files = read_zip(jar)?;
     let prefix = "data/minecraft/damage_type/";
+    let files = read_zip_prefix(jar, prefix)?;
     let mut types = BTreeMap::new();
     for (name, data) in &files {
         let Some(rest) = name.strip_prefix(prefix) else {
@@ -101,8 +122,8 @@ pub fn export_damage_types(jar: &str, out: &str) -> Result<(), String> {
 
 /// `damage-catalog.json`: id/message/scaling/exhaustion/effects/death columns.
 pub fn export_damage_catalog(jar: &str, out: &str) -> Result<(), String> {
-    let files = read_zip(jar)?;
     let prefix = "data/minecraft/damage_type/";
+    let files = read_zip_prefix(jar, prefix)?;
     let mut types = Vec::new();
     for (name, data) in &files {
         let Some(rest) = name.strip_prefix(prefix) else {
