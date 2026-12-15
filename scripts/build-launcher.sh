@@ -89,7 +89,7 @@ sources = [
     root / "scripts/prepare-horizon.sh", root / "scripts/apply-nclrf.py",
     root / "ios/NCLRResourceDownloader.m", root / "ios/NCLRResourceDownloader.h",
     root / "assets/bedrock-touch/custom_button.png",
-    root / "assets/cursor/dot.png",
+    root / "assets/cursor/arrow.png",
     root / "patches/ios-mouse-cursor-size.patch",
     root / "ios/compile-app-icon.sh", root / "ios/icons/BrandIcon.png",
     root / "ios/icons/NCLRDefaultSteve.png",
