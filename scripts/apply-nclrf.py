@@ -195,3 +195,6 @@ apply(root / "patches/0050-arena-spare-pool.patch")
 # cursor_points was scoped inside the sprite branch but also used by the
 # drawn-arrow fallback below it; hoist it so the crate compiles.
 apply(root / "patches/0051-fix-menu-cursor-scope.patch")
+
+# entry.rs uses AtomicU32 for the iOS hub statics but never imports it.
+apply(root / "patches/0052-fix-atomicu32-import.patch")
