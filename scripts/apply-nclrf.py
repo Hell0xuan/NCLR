@@ -191,3 +191,7 @@ apply(root / "patches/0049-nclr-touch-key-mods.patch")
 # Keep a bounded pool of up to 4 emptied section arena pages for reuse at
 # render distance 12-24 instead of a single spare page.
 apply(root / "patches/0050-arena-spare-pool.patch")
+
+# cursor_points was scoped inside the sprite branch but also used by the
+# drawn-arrow fallback below it; hoist it so the crate compiles.
+apply(root / "patches/0051-fix-menu-cursor-scope.patch")
