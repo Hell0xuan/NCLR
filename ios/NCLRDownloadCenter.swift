@@ -19,7 +19,7 @@ private enum NCLRResourceKind: Int, CaseIterable, Codable, Hashable, Identifiabl
     var source: NCLRResourceSource { self == .mods ? .community : .modrinth }
     var modrinthProjectType: String? {
         switch self {
-        case .mods: nil
+        case .mods: "mod"
         case .shaders: "shader"
         case .resourcePacks: "resourcepack"
         }
@@ -78,6 +78,7 @@ private struct NCLRResourceVersion: Identifiable, Hashable {
     let dependencies: [String]
     let available: Bool
     let compatibilityKnown: Bool
+    let incompatibilityReason: String?
 }
 
 private struct NCLRResourceDetails {
@@ -120,6 +121,8 @@ private enum NCLRAPIError: LocalizedError {
     case http(Int, String?)
     case missingFileHash
     case invalidProjectType
+    case offline
+    case timedOut
 
     var errorDescription: String? {
         switch self {
@@ -128,6 +131,8 @@ private enum NCLRAPIError: LocalizedError {
         case let .http(code, message): message ?? "网络请求失败（HTTP \(code)）。"
         case .missingFileHash: "来源没有提供可用的文件校验值。"
         case .invalidProjectType: "Modrinth 返回的项目类型与当前分类不符。"
+        case .offline: "当前无网络连接，请检查网络或代理设置后重试。"
+        case .timedOut: "连接资源服务器超时，请稍后重试。"
         }
     }
 }
@@ -171,7 +176,20 @@ private enum NCLRHTTPClient {
     private static func requestJSON(_ request: URLRequest,
                                     source: NCLRResourceSource,
                                     retry429: Bool) async throws -> Any {
-        let (data, response) = try await session.data(for: request)
+        let data: Data
+        let response: URLResponse
+        do {
+            (data, response) = try await session.data(for: request)
+        } catch let urlError as URLError {
+            switch urlError.code {
+            case .notConnectedToInternet, .networkConnectionLost, .dataNotAllowed:
+                throw NCLRAPIError.offline
+            case .timedOut:
+                throw NCLRAPIError.timedOut
+            default:
+                throw urlError
+            }
+        }
         guard let response = response as? HTTPURLResponse else {
             throw NCLRAPIError.invalidResponse
         }
@@ -267,6 +285,13 @@ private enum NCLRResourceParsing {
         let available = (string(raw["status"]) ?? "published") == "published"
             && supportsDevice && string(raw["side"]) != "server"
             && fileURL != nil && hashValid && fileSize > 0
+        let incompatibilityReason: String? = {
+            if (string(raw["status"]) ?? "published") != "published" { return "该版本未公开发布或已下架。" }
+            if string(raw["side"]) == "server" { return "仅限服务端使用，不支持 iOS 客户端。" }
+            if !supportsDevice { return "不支持当前 iOS / iPadOS 设备平台。" }
+            if !hashValid || fileURL == nil || fileSize <= 0 { return "缺少有效的下载地址或 SHA-256 校验值。" }
+            return nil
+        }()
         let compatibilityKnown = !game.isEmpty && !nclr.isEmpty && !platforms.isEmpty
         let dependencies = objects(raw["dependencies"]).compactMap {
             string($0["projectId"]) ?? string($0["id"])
@@ -282,7 +307,8 @@ private enum NCLRResourceParsing {
             fileSize: fileSize,
             sha256: hashValid ? sha256 : nil, sha512: nil, sha1: nil,
             downloadURL: fileURL, dependencies: dependencies,
-            available: available, compatibilityKnown: compatibilityKnown
+            available: available, compatibilityKnown: compatibilityKnown,
+            incompatibilityReason: incompatibilityReason
         )
     }
 
@@ -303,7 +329,7 @@ private enum NCLRResourceParsing {
         )
     }
 
-    static func modrinthVersion(_ raw: [String: Any]) -> NCLRResourceVersion? {
+    static func modrinthVersion(_ raw: [String: Any], kind: NCLRResourceKind) -> NCLRResourceVersion? {
         guard let id = string(raw["id"]),
               let version = string(raw["version_number"]),
               let file = objects(raw["files"]).first(where: { ($0["primary"] as? Bool) == true })
@@ -319,18 +345,36 @@ private enum NCLRResourceParsing {
         let dependencies = objects(raw["dependencies"]).compactMap {
             string($0["project_id"]) ?? string($0["version_id"])
         }
+        let loaders = strings(raw["loaders"])
+        let fileSize = (file["size"] as? NSNumber)?.int64Value ?? 0
+        var incompatibilityReason: String? = nil
+        var available = hasHash && fileSize > 0
+        if !hasHash {
+            incompatibilityReason = "缺少 SHA-512 / SHA-1 校验值，已禁止安装。"
+        } else if kind == .mods {
+            let lowerName = fileName.lowercased()
+            let lowerLoaders = loaders.map { $0.lowercased() }
+            let isHmod = lowerName.hasSuffix(".hmod")
+            let isHorizonLoader = lowerLoaders.contains("horizon") || lowerLoaders.contains("nclr")
+            if !isHmod || !isHorizonLoader {
+                available = false
+                let loaderLabel = loaders.isEmpty ? "Java JAR" : loaders.joined(separator: "/")
+                incompatibilityReason = "不兼容：文件为 \(loaderLabel)（\(fileName)），NCLR 仅支持 WASM .hmod 模组。"
+            }
+        }
         return NCLRResourceVersion(
             id: id, name: string(raw["name"]) ?? version, version: version,
             changelog: string(raw["changelog"]),
             publishedAt: string(raw["date_published"]),
-            gameVersions: game, nclrVersions: [], loaders: strings(raw["loaders"]),
+            gameVersions: game, nclrVersions: [], loaders: loaders,
             platformNames: [], apiVersion: nil,
-            fileName: fileName, fileSize: (file["size"] as? NSNumber)?.int64Value ?? 0,
+            fileName: fileName, fileSize: fileSize,
             sha256: nil, sha512: hasHash && sha512?.count == 128 ? sha512 : nil,
             sha1: hasHash && sha1?.count == 40 ? sha1 : nil,
             downloadURL: fileURL, dependencies: dependencies,
-            available: hasHash && ((file["size"] as? NSNumber)?.int64Value ?? 0) > 0,
-            compatibilityKnown: !game.isEmpty
+            available: available,
+            compatibilityKnown: !game.isEmpty,
+            incompatibilityReason: incompatibilityReason
         )
     }
 }
@@ -485,7 +529,7 @@ private final class NCLRModrinthProvider: NCLRResourceProvider {
             throw NCLRAPIError.invalidURL
         }
         async let projectResponse = NCLRHTTPClient.get(api.appendingPathComponent("project/\(projectID)"), source: .modrinth)
-        async let versionsResponse = loadVersions(projectID: projectID, gameVersion: gameVersion)
+        async let versionsResponse = loadVersions(projectID: projectID, kind: resource.kind, gameVersion: gameVersion)
         let (rawProject, rawVersions) = try await (projectResponse, versionsResponse)
         guard let project = rawProject as? [String: Any] else { throw NCLRAPIError.invalidResponse }
         let expectedType = resource.kind.modrinthProjectType
@@ -520,7 +564,7 @@ private final class NCLRModrinthProvider: NCLRResourceProvider {
             dependencies: dependencies, sourceName: "Modrinth")
     }
 
-    private func loadVersions(projectID: String, gameVersion: String?) async throws -> [NCLRResourceVersion] {
+    private func loadVersions(projectID: String, kind: NCLRResourceKind, gameVersion: String?) async throws -> [NCLRResourceVersion] {
         guard let projectSegment = NCLRResourceParsing.pathSegment(projectID) else {
             throw NCLRAPIError.invalidURL
         }
@@ -532,7 +576,7 @@ private final class NCLRModrinthProvider: NCLRResourceProvider {
         }
         guard let url = components.url else { throw NCLRAPIError.invalidURL }
         let raw = try await NCLRHTTPClient.get(url, source: .modrinth)
-        return (raw as? [[String: Any]] ?? []).compactMap(NCLRResourceParsing.modrinthVersion)
+        return (raw as? [[String: Any]] ?? []).compactMap { NCLRResourceParsing.modrinthVersion($0, kind: kind) }
     }
 
     private func loadOptions(for type: String) async throws -> (filters: [NCLRResourceFilter], gameVersions: [String]) {
@@ -1684,6 +1728,19 @@ private final class NCLRDownloadCenterModel: ObservableObject {
                                                                    projectID: resource.id)?.updateVersionID
     }
 
+    @Published private(set) var installedModIDs: Set<String> = []
+
+    func refreshInstalledModIDs() async {
+        guard let response = try? await NCLRCommunityBridge.request(
+            gameHome: gameHome, body: ["op": "inventory"]
+        ), let items = response["items"] as? [[String: Any]] else { return }
+        installedModIDs = Set(items.compactMap { ($0["id"] as? String)?.lowercased() })
+    }
+
+    func missingDependencies(for version: NCLRResourceVersion) -> [String] {
+        version.dependencies.filter { !installedModIDs.contains($0.lowercased()) }
+    }
+
     func association(for resource: NCLRResource) -> NCLRInstalledAssociation? {
         guard let association = NCLRInstalledCatalog.get(source: resource.kind.source,
                                                           projectID: resource.id),
@@ -2536,6 +2593,9 @@ private struct NCLRResourceDetailView: View {
                 if let date = version.publishedAt { Text(localizedDate(date)) }
             }
             .font(.caption).foregroundStyle(.secondary)
+            if let reason = version.incompatibilityReason {
+                Text(reason).font(.caption.weight(.medium)).foregroundStyle(.red)
+            }
             if resource.kind == .mods {
                 if let warning = modVersionWarning(version) {
                     Text(warning).font(.caption).foregroundStyle(.orange)
@@ -2549,8 +2609,13 @@ private struct NCLRResourceDetailView: View {
                     .font(.caption).foregroundStyle(.secondary)
             }
             if !version.dependencies.isEmpty {
+                let missing = model.missingDependencies(for: version)
                 Text("依赖：\(version.dependencies.joined(separator: ", "))")
                     .font(.caption).foregroundStyle(.secondary)
+                if !missing.isEmpty {
+                    Text("缺少前置依赖：\(missing.joined(separator: ", "))")
+                        .font(.caption.weight(.medium)).foregroundStyle(.orange)
+                }
             }
             if let changelog = version.changelog, !changelog.isEmpty {
                 NCLRMarkdownText(changelog).font(.footnote)
