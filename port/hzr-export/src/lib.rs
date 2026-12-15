@@ -55,13 +55,13 @@ pub fn read_zip_prefix(path: &str, prefix: &str) -> Result<BTreeMap<String, Vec<
         if entry.is_dir() {
             continue;
         }
-        let name = entry.name().map_err(|e| e.to_string())?;
+        let name = entry.name().map_err(|e| e.to_string())?.to_string();
         if !name.starts_with(prefix) {
             continue;
         }
         let mut data = Vec::with_capacity(entry.size() as usize);
         entry.read_to_end(&mut data).map_err(|e| e.to_string())?;
-        files.insert(name.to_string(), data);
+        files.insert(name, data);
     }
     Ok(files)
 }
