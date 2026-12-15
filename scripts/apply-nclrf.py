@@ -187,3 +187,7 @@ apply(root / "patches/0048-ios-pointer-ownership.patch")
 # keypad adds must reach the mods' key mappings, key hooks and mouse button
 # hooks as a window key or mouse button does, not only the vanilla key path.
 apply(root / "patches/0049-nclr-touch-key-mods.patch")
+
+# Keep a bounded pool of up to 4 emptied section arena pages for reuse at
+# render distance 12-24 instead of a single spare page.
+apply(root / "patches/0050-arena-spare-pool.patch")
